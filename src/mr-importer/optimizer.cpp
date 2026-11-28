@@ -162,8 +162,9 @@ static std::pair<size_t, float> determine_lod_count_and_ratio(
     size_t result_indices_size = result_indices.size();
     size_t result_shadow_indices_size = result_shadow_indices.size();
 
-    index_array.append_range(std::move(result_indices));
-    index_array.append_range(std::move(result_shadow_indices));
+    index_array.insert(index_array.end(), result_indices.begin(), result_indices.end());
+    index_array.insert(
+        index_array.end(), result_shadow_indices.begin(), result_shadow_indices.end());
 
     result_indices_span =
         IndexSpan(index_array.data() + original_index_array_size, result_indices_size);

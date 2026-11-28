@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from conan import ConanFile
 from conan.tools.cmake import CMakeToolchain, CMake, cmake_layout, CMakeDeps
 from conan.tools.build import check_min_cppstd
@@ -41,7 +39,6 @@ class mr_importerRecipe(ConanFile):
 
         self.requires("glm/1.0.1")
 
-        self.requires("openusd/26.03")
         self.requires("slang/2025.10.4")
 
         self.requires("onetbb/2022.2.0", force=True)
@@ -74,18 +71,6 @@ class mr_importerRecipe(ConanFile):
     def generate(self):
         tc = CMakeToolchain(self)
         tc.generator = "Ninja"
-
-        openusd = self.dependencies.get("openusd")
-        if openusd is not None:
-            pkg = Path(openusd.package_folder)
-            for sub in ("lib/usd", "lib64/usd"):
-                candidate = pkg / sub
-                if (candidate / "sdf" / "resources" / "plugInfo.json").is_file():
-                    tc.cache_variables["MR_IMPORTER_PXR_USD_PLUGIN_ROOT"] = str(
-                        candidate
-                    ).replace("\\", "/")
-                    break
-
         tc.generate()
 
         deps = CMakeDeps(self)
