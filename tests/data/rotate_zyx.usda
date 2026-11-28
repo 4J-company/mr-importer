@@ -1,0 +1,17 @@
+#usda 1.0
+(
+    defaultPrim = "Spun"
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+
+def Mesh "Spun"
+{
+    float3 xformOp:rotateZYX = (0, 0, 90)
+    uniform token[] xformOpOrder = ["xformOp:rotateZYX"]
+
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    uniform token subdivisionScheme = "none"
+}

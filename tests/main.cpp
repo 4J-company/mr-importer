@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 #include <mr-importer/importer.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <string>
 
 namespace fs = std::filesystem;
 
@@ -181,6 +183,46 @@ TEST(UsdImport, RelativePreviewTexture)
   EXPECT_GT(textures[0].image.height, 0);
 }
 
+TEST(UsdImport, SublayerTextureUsesAuthoringDirectory)
+{
+  auto model = mr::importer::import(data_file("anchored/root.usda"), material_options());
+  ASSERT_TRUE(model.has_value());
+  auto const *mesh = find_mesh(*model, "Quad");
+  ASSERT_NE(mesh, nullptr);
+  ASSERT_LT(mesh->material, model->materials.size());
+  auto const &textures = model->materials[mesh->material].textures;
+  ASSERT_EQ(textures.size(), 1u);
+  EXPECT_EQ(textures[0].name, "white.png");
+  EXPECT_GT(textures[0].image.width, 0);
+}
+
+TEST(UsdImport, RotateZYXIsNotIdentity)
+{
+  auto model = mr::importer::import(data_file("rotate_zyx.usda"), mr::importer::Options::None);
+  ASSERT_TRUE(model.has_value());
+  auto const *mesh = find_mesh(*model, "Spun");
+  ASSERT_NE(mesh, nullptr);
+  ASSERT_EQ(mesh->transforms.size(), 1u);
+  auto const &transform = mesh->transforms[0];
+  EXPECT_NEAR(transform[0][0], 0.f, 1e-4f);
+  EXPECT_NEAR(transform[0][1], -1.f, 1e-4f);
+  EXPECT_NEAR(transform[1][0], 1.f, 1e-4f);
+  EXPECT_NEAR(transform[1][1], 0.f, 1e-4f);
+  EXPECT_NEAR(translation(transform, 0), 0.f, 1e-4f);
+}
+
+TEST(UsdImport, ResetXformStackDropsParent)
+{
+  auto model = mr::importer::import(data_file("reset.usda"), mr::importer::Options::None);
+  ASSERT_TRUE(model.has_value());
+  auto const *mesh = find_mesh(*model, "Reset");
+  ASSERT_NE(mesh, nullptr);
+  ASSERT_EQ(mesh->transforms.size(), 1u);
+  EXPECT_NEAR(translation(mesh->transforms[0], 0), 2.f, 1e-4f);
+  EXPECT_NEAR(translation(mesh->transforms[0], 1), 0.f, 1e-4f);
+  EXPECT_NEAR(translation(mesh->transforms[0], 2), 0.f, 1e-4f);
+}
+
 TEST(UsdImport, CameraAndLights)
 {
   auto model = mr::importer::import(data_file("camera_lights.usda"), mr::importer::Options::None);
@@ -242,7 +284,19 @@ TEST(UsdImport, RejectsInconsistentTopology)
 
 TEST(UsdImport, ParallelMeshesKeepIndependentSlots)
 {
-  fs::path const path = fs::temp_directory_path() / "mr-importer-parallel.usda";
+  fs::path const dir = fs::temp_directory_path() /
+                       ("mr-importer-parallel-" +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup()
+    {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } cleanup{dir};
+  fs::path const path = dir / "scene.usda";
   {
     std::ofstream out(path);
     ASSERT_TRUE(out.is_open());
@@ -282,5 +336,4 @@ TEST(UsdImport, ParallelMeshesKeepIndependentSlots)
         (i % 8 + 1) / 10.f,
         1e-4f);
   }
-  fs::remove(path);
 }

@@ -4,9 +4,10 @@
  *
  * The stage is loaded through LightUSD's native next API.
  * World matrices stay in USD's row-vector convention: a child's world matrix is
- * local * parent, and a Z-up stage is corrected by multiplying that matrix by a
- * +Z to +Y rotation. The stored Transform is the transpose of that matrix so
- * column-vector consumers see the same mapping. Vertex positions are not rewritten.
+ * local * parent, unless the prim resets the transform stack, in which case the
+ * parent is the stage up-axis correction. A Z-up stage maps +Z to +Y on that
+ * matrix. The stored Transform is the transpose so column-vector consumers see
+ * the same mapping. Vertex positions are not rewritten.
  *
  * Mesh and material conversion each write one pre-sized slot from TBB. The stage
  * is only read after composition has finished, so that work does not nest inside
@@ -18,9 +19,11 @@
 #include "flowgraph.hpp"
 #include "pch.hpp"
 
+#include "next/eval/xform-eval.hh"
+#include "next/layer/asset-anchor.hh"
+#include "next/layer/prim-spec.hh"
 #include "next/load-usd.hh"
 #include "next/schema/geom-mesh.hh"
-#include "next/schema/geom-xform.hh"
 #include "next/schema/usd-geom-camera.hh"
 #include "next/schema/usd-lux.hh"
 #include "next/schema/usd-shade.hh"
@@ -104,9 +107,11 @@ RowMatrix stage_up_axis_correction(Stage const &stage)
 
 RowMatrix local_matrix(UsdPrim const &prim)
 {
-  lightusd::next::UsdGeomXform xform(prim);
+  // The schema wrapper mis-parses rotateZYX (and the other non-XYZ orders) as a
+  // single-axis op and then returns identity. The evaluator applies the
+  // authored Euler order. Time 0 is the default sample used by the previous loader.
   RowMatrix local = identity_matrix();
-  if (!xform.ComputeLocalTransform(local.data())) {
+  if (!lightusd::next::ComputeLocalTransform(prim, local.data(), 0.0)) {
     return identity_matrix();
   }
   return local;
@@ -371,7 +376,18 @@ void append_connected_texture(Stage const &stage,
   }
   std::filesystem::path image_path = texture.file;
   if (image_path.is_relative()) {
-    image_path = stage_dir / image_path;
+    uint32_t anchor_id = 0;
+    if (lightusd::next::PrimSpec const *spec = shader.GetPrimSpec()) {
+      anchor_id = spec->asset_anchor_id();
+    }
+    std::string const anchored = lightusd::next::ResolveAssetAnchorPath(texture.file, anchor_id);
+    std::filesystem::path const anchored_path(anchored);
+    if (!anchored.empty() && anchored_path.is_absolute()) {
+      image_path = anchored_path;
+    }
+    else {
+      image_path = stage_dir / image_path;
+    }
   }
   auto image = load_image_from_file_path(image_path, options);
   if (!image.has_value()) {
@@ -588,8 +604,11 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
       return;
     }
     RowMatrix const local = local_matrix(prim);
+    // !resetXformStack! drops the parent chain and keeps the stage up-axis correction.
+    RowMatrix const &inherited =
+        lightusd::next::HasResetXformStack(prim) ? up_correction : parent_world;
     RowMatrix world{};
-    multiply_row_major(local, parent_world, world);
+    multiply_row_major(local, inherited, world);
 
     if (lightusd::next::IsMesh(prim)) {
       MeshBuildItem item;

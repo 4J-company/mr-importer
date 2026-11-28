@@ -52,6 +52,14 @@ endif()
 if(NOT TARGET lightusd::lightusd_static)
   add_library(lightusd::lightusd_static ALIAS lightusd_next)
 endif()
+# The shared C API is the only upstream place that marks these static
+# libraries PIC. A shared importer still links them, so set it here.
+if(TARGET lightusd_next)
+  set_property(TARGET lightusd_next PROPERTY POSITION_INDEPENDENT_CODE ON)
+endif()
+if(TARGET lightusd_core_c)
+  set_property(TARGET lightusd_core_c PROPERTY POSITION_INDEPENDENT_CODE ON)
+endif()
 
 CPMAddPackage("gh:spnda/dds_image#main")
 if(TARGET dds_image)

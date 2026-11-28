@@ -86,4 +86,12 @@ class mr_importerRecipe(ConanFile):
         cmake.install()
 
     def package_info(self):
-        self.cpp_info.libs = ["mr-importer-lib"]
+        # lightusd_next needs lightusd_core_c, libdl, pthread, and libm.
+        # List them after this static library so consumers resolve those symbols.
+        self.cpp_info.libs = ["mr-importer-lib", "lightusd_next", "lightusd_core_c"]
+        if self.settings.os == "Linux":
+            self.cpp_info.system_libs.extend(["dl", "pthread", "m"])
+        elif self.settings.os == "Macos":
+            self.cpp_info.system_libs.extend(["pthread", "m"])
+        elif self.settings.os == "Windows":
+            self.cpp_info.system_libs.extend(["psapi"])
