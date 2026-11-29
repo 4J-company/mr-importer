@@ -86,6 +86,14 @@ install(TARGETS ${MR_IMPORTER_LIB_NAME} dds_image wuffs
     RUNTIME DESTINATION bin
     INCLUDES DESTINATION include
 )
+# LightUSD installs with GNUInstallDirs. That is lib64 outside Debian when the
+# prefix is not /usr, and CMakeDeps only searches lib/. Install the archives
+# the static importer references into lib/ as well.
+if(TARGET lightusd_next AND TARGET lightusd_core_c)
+  install(TARGETS lightusd_next lightusd_core_c
+      ARCHIVE DESTINATION lib
+      LIBRARY DESTINATION lib)
+endif()
 
 install(DIRECTORY include/ DESTINATION include)
 install(EXPORT mr-importer-targets

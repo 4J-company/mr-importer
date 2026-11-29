@@ -54,11 +54,13 @@ if(NOT TARGET lightusd::lightusd_static)
 endif()
 # The shared C API is the only upstream place that marks these static
 # libraries PIC. A shared importer still links them, so set it here.
-if(TARGET lightusd_next)
-  set_property(TARGET lightusd_next PROPERTY POSITION_INDEPENDENT_CODE ON)
-endif()
-if(TARGET lightusd_core_c)
-  set_property(TARGET lightusd_core_c PROPERTY POSITION_INDEPENDENT_CODE ON)
+# Archives also have to sit next to libmr-importer-lib.a. Conan editable
+# packages and cmake_layout search that directory, and LightUSD writes its
+# own output under _deps.
+if(TARGET lightusd_next AND TARGET lightusd_core_c)
+  set_target_properties(lightusd_next lightusd_core_c PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()
 
 CPMAddPackage("gh:spnda/dds_image#main")
