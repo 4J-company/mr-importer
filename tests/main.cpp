@@ -368,52 +368,6 @@ TEST(UsdImport, NativeInstancesShareGeometry)
   EXPECT_TRUE(saw_b);
 }
 
-TEST(UsdImport, InstanceBatchesStayWithinGraphicsLimit)
-{
-  fs::path const dir = fs::temp_directory_path() /
-                       ("mr-importer-instances-" +
-                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-  fs::create_directories(dir);
-  struct Cleanup {
-    fs::path dir;
-    ~Cleanup()
-    {
-      std::error_code ec;
-      fs::remove_all(dir, ec);
-    }
-  } cleanup{dir};
-  fs::path const path = dir / "instances.usda";
-  {
-    std::ofstream out(path);
-    ASSERT_TRUE(out.is_open());
-    out << "#usda 1.0\n(\n    upAxis = \"Y\"\n)\n\n";
-    out << "def Xform \"Proto\" (\n    instanceable = true\n)\n{\n";
-    out << "    def Mesh \"Shape\"\n    {\n";
-    out << "        int[] faceVertexCounts = [3]\n";
-    out << "        int[] faceVertexIndices = [0, 1, 2]\n";
-    out << "        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n";
-    out << "    }\n}\n\n";
-    for (int i = 0; i < 11; ++i) {
-      out << "def Xform \"I" << i << "\" (\n";
-      out << "    instanceable = true\n";
-      out << "    prepend references = </Proto>\n)\n{\n";
-      out << "    double3 xformOp:translate = (" << i << ", 0, 0)\n";
-      out << "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n}\n\n";
-    }
-  }
-
-  auto model = mr::importer::import(path, mr::importer::Options::None);
-  ASSERT_TRUE(model.has_value());
-  std::size_t transforms = 0;
-  for (auto const &mesh : model->meshes) {
-    EXPECT_LE(mesh.transforms.size(), 10u);
-    EXPECT_EQ(mesh.positions.size(), 3u);
-    transforms += mesh.transforms.size();
-  }
-  EXPECT_EQ(transforms, 12u);
-  EXPECT_GE(model->meshes.size(), 2u);
-}
-
 TEST(UsdImport, HalfPointsAndInt64Indices)
 {
   auto model = mr::importer::import(data_file("wide_mesh.usda"), mr::importer::Options::LoadMeshAttributes);

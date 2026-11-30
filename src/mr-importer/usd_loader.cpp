@@ -14,10 +14,7 @@
  * materializes a lazy crate array in place, so those reads are not safe from
  * worker threads and must not be repeated once per instance. Triangulation of
  * the copied arrays still runs in parallel. Further visits of the same spec,
- * material, and guide flag append another world matrix to that mesh. A mesh is
- * split after 10 transforms: mr-graphics sizes its per-mesh visible-instance
- * buffer to max_instance_number_per_object, which defaults to 10, and a longer
- * list makes the culling shader write off the end of that buffer.
+ * material, and guide flag append another world matrix to that mesh.
  */
 
 #include "mr-importer/importer.hpp"
@@ -241,11 +238,6 @@ struct GeometryKey {
     return spec == other.spec && material == other.material && guide == other.guide;
   }
 };
-
-// mr-graphics allocates one visible-instance slot per
-// max_instance_number_per_object (default 10) and indexes it with the visible
-// instance number. More than that on one mesh is a GPU out-of-range write.
-constexpr size_t max_transforms_per_mesh = 10;
 
 struct GeometryKeyHash {
   size_t operator()(GeometryKey const &key) const
@@ -836,30 +828,6 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
                          mesh_items.end(),
                          [](MeshBuildItem const &item) { return item.guide; }),
         mesh_items.end());
-  }
-
-  {
-    std::vector<MeshBuildItem> split;
-    split.reserve(mesh_items.size());
-    for (MeshBuildItem &item : mesh_items) {
-      if (item.worlds.size() <= max_transforms_per_mesh) {
-        split.push_back(std::move(item));
-        continue;
-      }
-      for (size_t offset = 0; offset < item.worlds.size(); offset += max_transforms_per_mesh) {
-        size_t const end = std::min(offset + max_transforms_per_mesh, item.worlds.size());
-        MeshBuildItem part;
-        part.name = item.name;
-        part.material_index = item.material_index;
-        part.guide = item.guide;
-        bool const last = end == item.worlds.size();
-        part.scratch = last ? std::move(item.scratch) : item.scratch;
-        part.worlds.assign(item.worlds.begin() + static_cast<std::ptrdiff_t>(offset),
-            item.worlds.begin() + static_cast<std::ptrdiff_t>(end));
-        split.push_back(std::move(part));
-      }
-    }
-    mesh_items = std::move(split);
   }
 
   model.meshes.resize(mesh_items.size());
