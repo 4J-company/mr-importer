@@ -9,9 +9,12 @@
  * matrix. The stored Transform is the transpose so column-vector consumers see
  * the same mapping. Vertex positions are not rewritten.
  *
- * Mesh and material conversion each write one pre-sized slot from TBB. The stage
- * is only read after composition has finished, so that work does not nest inside
- * LightUSD's own threads and does not take a mutex around conversion.
+ * Material conversion writes one pre-sized slot from TBB. Mesh arrays are read
+ * on the calling thread: native instances share one prim spec, and LightUSD
+ * materializes a lazy crate array in place, so those reads are not safe from
+ * worker threads and must not be repeated once per instance. Triangulation of
+ * the copied arrays still runs in parallel. Further visits of the same spec,
+ * material, and guide flag append another world matrix to that mesh.
  */
 
 #include "mr-importer/importer.hpp"
@@ -27,11 +30,15 @@
 #include "next/schema/usd-geom-camera.hh"
 #include "next/schema/usd-lux.hh"
 #include "next/schema/usd-shade.hh"
+#include "next/types/type-id.hh"
+#include "next/types/value-view.hh"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -214,12 +221,119 @@ struct MeshGeometryScratch {
 };
 
 struct MeshBuildItem {
-  UsdPrim prim;
-  RowMatrix world = identity_matrix();
+  MeshGeometryScratch scratch;
+  std::vector<RowMatrix> worlds;
   std::string name;
   size_t material_index = 0;
   bool guide = false;
 };
+
+struct GeometryKey {
+  void const *spec = nullptr;
+  size_t material = 0;
+  bool guide = false;
+
+  bool operator==(GeometryKey const &other) const
+  {
+    return spec == other.spec && material == other.material && guide == other.guide;
+  }
+};
+
+struct GeometryKeyHash {
+  size_t operator()(GeometryKey const &key) const
+  {
+    size_t hash = std::hash<void const *>{}(key.spec);
+    hash ^= std::hash<size_t>{}(key.material) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    hash ^= static_cast<size_t>(key.guide) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+    return hash;
+  }
+};
+
+bool copy_float_components(Value const &value, std::vector<float> &out)
+{
+  lightusd::next::ArrayScratch<float> floats;
+  lightusd::next::ArrayView<float> view;
+  if (lightusd::next::GetFloatArrayView(value, &floats, &view) && !view.empty()) {
+    out.assign(view.begin(), view.end());
+    return true;
+  }
+
+  lightusd::next::ArrayScratch<double> doubles;
+  lightusd::next::ArrayView<double> wide;
+  if (lightusd::next::GetDoubleArrayView(value, &doubles, &wide) && !wide.empty()) {
+    out.resize(wide.size);
+    for (size_t i = 0; i < wide.size; ++i) {
+      out[i] = static_cast<float>(wide[i]);
+    }
+    return true;
+  }
+
+  // point3h / normal3h / texcoord2h keep their half role after materialize, but
+  // the storage is widened to float. as_float_array() rejects that role.
+  if (value.is_array() &&
+      lightusd::next::GetComponentType(value.type_id()) == lightusd::next::TypeId::Half) {
+    size_t const components = lightusd::next::GetComponentCount(value.type_id());
+    if (components == 0) {
+      return false;
+    }
+    size_t const elements = value.array_size();
+    if (elements == 0 || elements > (std::numeric_limits<size_t>::max)() / components) {
+      return false;
+    }
+    float const *data = static_cast<float const *>(value.raw_data());
+    if (data == nullptr) {
+      return false;
+    }
+    out.assign(data, data + elements * components);
+    return true;
+  }
+  return false;
+}
+
+bool copy_index_components(Value const &value, std::vector<int> &out)
+{
+  lightusd::next::ArrayScratch<int32_t> ints;
+  lightusd::next::ArrayView<int32_t> view;
+  if (lightusd::next::GetIntArrayView(value, &ints, &view) && !view.empty()) {
+    out.assign(view.begin(), view.end());
+    return true;
+  }
+
+  lightusd::next::ArrayScratch<int64_t> wide;
+  lightusd::next::ArrayView<int64_t> view64;
+  if (lightusd::next::GetInt64ArrayView(value, &wide, &view64) && !view64.empty()) {
+    out.resize(view64.size);
+    for (size_t i = 0; i < view64.size; ++i) {
+      int64_t const index = view64[i];
+      if (index < std::numeric_limits<int>::min() || index > std::numeric_limits<int>::max()) {
+        return false;
+      }
+      out[i] = static_cast<int>(index);
+    }
+    return true;
+  }
+  return false;
+}
+
+std::vector<float> attribute_floats(UsdPrim const &prim, char const *name)
+{
+  std::vector<float> out;
+  if (Value const *value = prim.GetPropertyValue(name)) {
+    copy_float_components(*value, out);
+  }
+  return out;
+}
+
+std::vector<int> topology_ints(UsdPrim const &prim, char const *name)
+{
+  std::vector<int> out;
+  if (Value const *value = prim.GetPropertyValue(name)) {
+    if (!copy_index_components(*value, out)) {
+      out.clear();
+    }
+  }
+  return out;
+}
 
 bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Options options)
 {
@@ -230,11 +344,20 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
   }
 
   std::vector<float> points = geom.GetPoints();
+  if (points.empty()) {
+    points = attribute_floats(prim, "points");
+  }
   if (points.size() < 3 || points.size() % 3 != 0) {
     return false;
   }
   std::vector<int> face_vertex_counts = geom.GetFaceVertexCounts();
+  if (face_vertex_counts.empty()) {
+    face_vertex_counts = topology_ints(prim, "faceVertexCounts");
+  }
   std::vector<int> face_vertex_indices = geom.GetFaceVertexIndices();
+  if (face_vertex_indices.empty()) {
+    face_vertex_indices = topology_ints(prim, "faceVertexIndices");
+  }
   if (face_vertex_counts.empty()) {
     return false;
   }
@@ -270,10 +393,19 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
     // Only vertex-sized arrays are consumed. Face-varying data is left unused,
     // matching the previous importer.
     std::vector<float> normals = geom.GetNormals();
+    if (normals.empty()) {
+      normals = attribute_floats(prim, "normals");
+    }
     if (normals.size() == points.size()) {
       scratch.normals_xyz = std::move(normals);
     }
     std::vector<float> uvs = geom.GetUVs();
+    if (uvs.empty()) {
+      uvs = attribute_floats(prim, "primvars:st");
+    }
+    if (uvs.empty()) {
+      uvs = attribute_floats(prim, "primvars:uv");
+    }
     if (uvs.size() == vertex_count * 2) {
       scratch.uv_xy = std::move(uvs);
     }
@@ -599,6 +731,8 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
   };
 
   std::vector<MeshBuildItem> mesh_items;
+  std::unordered_map<GeometryKey, size_t, GeometryKeyHash> geometry_slot;
+  constexpr size_t rejected_geometry = static_cast<size_t>(-1);
   auto walk_scene = [&](auto const &self, UsdPrim const &prim, RowMatrix const &parent_world) -> void {
     if (!prim_is_visited(prim)) {
       return;
@@ -611,11 +745,8 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
     multiply_row_major(local, inherited, world);
 
     if (lightusd::next::IsMesh(prim)) {
-      MeshBuildItem item;
-      item.prim = prim;
-      item.world = world;
-      item.name = prim.GetName();
-      item.guide = is_guide_purpose(prim);
+      size_t material_index = 0;
+      bool const guide = is_guide_purpose(prim);
       std::string const bound =
           lightusd::next::GetInheritedBoundMaterialPath(stage, prim.GetPath().str());
       if (!bound.empty()) {
@@ -623,17 +754,43 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
         if (it == material_index_by_path.end()) {
           UsdPrim bound_material = stage.GetPrimAtPath(bound);
           if (bound_material.IsValid() && lightusd::next::IsMaterial(bound_material)) {
-            size_t const index = material_prims.size() + 1;
-            material_index_by_path.emplace(bound, index);
+            material_index = material_prims.size() + 1;
+            material_index_by_path.emplace(bound, material_index);
             material_prims.push_back(bound_material);
-            item.material_index = index;
           }
         }
         else {
-          item.material_index = it->second;
+          material_index = it->second;
         }
       }
-      mesh_items.push_back(std::move(item));
+
+      void const *spec = prim.GetPrimSpec();
+      GeometryKey const key{spec, material_index, guide};
+      bool const share = spec != nullptr;
+      auto const found = share ? geometry_slot.find(key) : geometry_slot.end();
+      if (found != geometry_slot.end()) {
+        if (found->second != rejected_geometry) {
+          mesh_items[found->second].worlds.push_back(world);
+        }
+      }
+      else {
+        MeshBuildItem item;
+        item.name = prim.GetName();
+        item.material_index = material_index;
+        item.guide = guide;
+        if (!extract_mesh_geometry(prim, item.scratch, options)) {
+          if (share) {
+            geometry_slot.emplace(key, rejected_geometry);
+          }
+        }
+        else {
+          item.worlds.push_back(world);
+          if (share) {
+            geometry_slot.emplace(key, mesh_items.size());
+          }
+          mesh_items.push_back(std::move(item));
+        }
+      }
     }
     else if (lightusd::next::IsCamera(prim)) {
       append_camera(prim, world, model);
@@ -679,14 +836,15 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
     tbb::parallel_for(size_t{0}, mesh_items.size(), [&](size_t i) {
       Mesh &mesh = model.meshes[i];
       MeshBuildItem const &item = mesh_items[i];
-      MeshGeometryScratch scratch;
-      if (!extract_mesh_geometry(item.prim, scratch, options)) {
-        mesh = Mesh{};
+      finalize_mesh_from_scratch(item.scratch, mesh, options);
+      if (mesh.indices.empty()) {
         return;
       }
-      finalize_mesh_from_scratch(scratch, mesh, options);
       mesh.name = item.name;
-      mesh.transforms = {transform_from_row_major(item.world)};
+      mesh.transforms.reserve(item.worlds.size());
+      for (RowMatrix const &world_matrix : item.worlds) {
+        mesh.transforms.push_back(transform_from_row_major(world_matrix));
+      }
       mesh.material = item.material_index;
     });
   }

@@ -337,3 +337,51 @@ TEST(UsdImport, ParallelMeshesKeepIndependentSlots)
         1e-4f);
   }
 }
+
+TEST(UsdImport, NativeInstancesShareGeometry)
+{
+  auto model = mr::importer::import(data_file("instances.usda"), mr::importer::Options::None);
+  ASSERT_TRUE(model.has_value());
+  ASSERT_LE(model->meshes.size(), 2u);
+  ASSERT_FALSE(model->meshes.empty());
+  std::size_t transforms = 0;
+  bool saw_origin = false;
+  bool saw_a = false;
+  bool saw_b = false;
+  for (auto const &mesh : model->meshes) {
+    EXPECT_EQ(mesh.name, "Shape");
+    EXPECT_EQ(mesh.positions.size(), 3u);
+    EXPECT_EQ(mesh.indices.size(), 3u);
+    EXPECT_NEAR(mesh.positions[0][0], 0.f, 1e-5f);
+    for (auto const &transform : mesh.transforms) {
+      float const x = translation(transform, 0);
+      float const y = translation(transform, 1);
+      saw_origin = saw_origin || (std::abs(x) < 1e-4f && std::abs(y) < 1e-4f);
+      saw_a = saw_a || (std::abs(x - 10.f) < 1e-4f && std::abs(y) < 1e-4f);
+      saw_b = saw_b || (std::abs(x) < 1e-4f && std::abs(y - 5.f) < 1e-4f);
+      ++transforms;
+    }
+  }
+  EXPECT_EQ(transforms, 3u);
+  EXPECT_TRUE(saw_origin);
+  EXPECT_TRUE(saw_a);
+  EXPECT_TRUE(saw_b);
+}
+
+TEST(UsdImport, HalfPointsAndInt64Indices)
+{
+  auto model = mr::importer::import(data_file("wide_mesh.usda"), mr::importer::Options::LoadMeshAttributes);
+  ASSERT_TRUE(model.has_value());
+  auto const *mesh = find_mesh(*model, "HalfMesh");
+  ASSERT_NE(mesh, nullptr);
+  ASSERT_EQ(mesh->positions.size(), 3u);
+  ASSERT_EQ(mesh->indices.size(), 3u);
+  EXPECT_NEAR(mesh->positions[1][0], 1.f, 1e-3f);
+  EXPECT_NEAR(mesh->positions[2][1], 2.f, 1e-3f);
+  EXPECT_EQ(mesh->indices[0], 0u);
+  EXPECT_EQ(mesh->indices[1], 1u);
+  EXPECT_EQ(mesh->indices[2], 2u);
+  ASSERT_EQ(mesh->attributes.size(), 3u);
+  EXPECT_NEAR(mesh->attributes[0].normal[2], 1.f, 1e-3f);
+  EXPECT_NEAR(mesh->attributes[2].texcoord.y(), 1.f, 1e-3f);
+}
