@@ -1,0 +1,52 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+
+def Xform "World"
+{
+    def DistantLight "Sun"
+    {
+        color3f inputs:color = (0.5, 0.25, 0.125)
+        float inputs:intensity = 2
+        float inputs:exposure = 1
+    }
+
+    def SphereLight "Spot"
+    {
+        color3f inputs:color = (1, 0, 0)
+        float inputs:intensity = 4
+        float inputs:exposure = 0
+        float inputs:shaping:cone:angle = 30
+    }
+
+    def SphereLight "Lamp"
+    {
+        color3f inputs:color = (0, 1, 0)
+        float inputs:intensity = 3
+        float inputs:exposure = 0
+    }
+
+    def DiskLight "Disk"
+    {
+        color3f inputs:color = (0, 0, 1)
+        float inputs:intensity = 1.5
+        float inputs:exposure = 0
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 100
+    }
+
+    def Camera "Cam"
+    {
+        token projection = "perspective"
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+    }
+}
