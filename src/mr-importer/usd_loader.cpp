@@ -12,9 +12,12 @@
  * Material conversion writes one pre-sized slot from TBB. Mesh arrays are read
  * on the calling thread: native instances share one prim spec, and LightUSD
  * materializes a lazy crate array in place, so those reads are not safe from
- * worker threads and must not be repeated once per instance. Triangulation of
- * the copied arrays still runs in parallel. Further visits of the same spec,
- * material, and guide flag append another world matrix to that mesh.
+ * worker threads and must not be repeated once per instance. A native instance
+ * root is expanded once; later instances of that prototype only append
+ * transforms. Materials are keyed by prim spec, so instance proxies of one
+ * material stay one slot. Triangulation of the copied arrays still runs in
+ * parallel. Further visits of the same spec, material, and guide flag append
+ * another world matrix to that mesh.
  */
 
 #include "mr-importer/importer.hpp"
@@ -41,6 +44,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,15 +67,68 @@ void multiply_row_major(RowMatrix const &a, RowMatrix const &b, RowMatrix &out)
 {
   RowMatrix result{};
   for (int row = 0; row < 4; ++row) {
-    for (int col = 0; col < 4; ++col) {
-      double value = 0;
-      for (int k = 0; k < 4; ++k) {
-        value += a[row * 4 + k] * b[k * 4 + col];
-      }
-      result[row * 4 + col] = value;
-    }
+    double const a0 = a[row * 4 + 0];
+    double const a1 = a[row * 4 + 1];
+    double const a2 = a[row * 4 + 2];
+    double const a3 = a[row * 4 + 3];
+    result[row * 4 + 0] = a0 * b[0] + a1 * b[4] + a2 * b[8] + a3 * b[12];
+    result[row * 4 + 1] = a0 * b[1] + a1 * b[5] + a2 * b[9] + a3 * b[13];
+    result[row * 4 + 2] = a0 * b[2] + a1 * b[6] + a2 * b[10] + a3 * b[14];
+    result[row * 4 + 3] = a0 * b[3] + a1 * b[7] + a2 * b[11] + a3 * b[15];
   }
   out = result;
+}
+
+bool invert_row_major(RowMatrix const &m, RowMatrix &out)
+{
+  double a[4][8]{};
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      a[row][col] = m[row * 4 + col];
+    }
+    a[row][4 + row] = 1.0;
+  }
+  for (int col = 0; col < 4; ++col) {
+    int pivot = col;
+    double best = std::abs(a[col][col]);
+    for (int row = col + 1; row < 4; ++row) {
+      double const value = std::abs(a[row][col]);
+      if (value > best) {
+        best = value;
+        pivot = row;
+      }
+    }
+    if (best < 1e-12) {
+      return false;
+    }
+    if (pivot != col) {
+      for (int k = 0; k < 8; ++k) {
+        std::swap(a[col][k], a[pivot][k]);
+      }
+    }
+    double const scale = a[col][col];
+    for (int k = col; k < 8; ++k) {
+      a[col][k] /= scale;
+    }
+    for (int row = 0; row < 4; ++row) {
+      if (row == col) {
+        continue;
+      }
+      double const factor = a[row][col];
+      if (factor == 0.0) {
+        continue;
+      }
+      for (int k = col; k < 8; ++k) {
+        a[row][k] -= factor * a[col][k];
+      }
+    }
+  }
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      out[row * 4 + col] = a[row][4 + col];
+    }
+  }
+  return true;
 }
 
 /** Transpose a USD row-major matrix into a column-vector Transform. */
@@ -112,21 +169,87 @@ RowMatrix stage_up_axis_correction(Stage const &stage)
   return identity_matrix();
 }
 
-RowMatrix local_matrix(UsdPrim const &prim)
+struct LocalXform {
+  RowMatrix matrix = identity_matrix();
+  bool reset = false;
+};
+
+/**
+ * Local matrix plus the reset-stack flag.
+ *
+ * An empty op list is identity. A single xformOp:translate is the common case
+ * on instanced props, and it is the translation row of a row-vector matrix, so
+ * that case does not need the schema registry. Every other order goes through
+ * ComputeLocalTransform, which applies the authored Euler order the schema
+ * wrapper drops. Time 0 is the default sample used by the previous loader.
+ */
+lightusd::next::PropNameId xform_order_id()
 {
-  // The schema wrapper mis-parses rotateZYX (and the other non-XYZ orders) as a
-  // single-axis op and then returns identity. The evaluator applies the
-  // authored Euler order. Time 0 is the default sample used by the previous loader.
-  RowMatrix local = identity_matrix();
-  if (!lightusd::next::ComputeLocalTransform(prim, local.data(), 0.0)) {
-    return identity_matrix();
-  }
-  return local;
+  static lightusd::next::PropNameId const id = lightusd::next::GetPropNameTable().intern("xformOpOrder");
+  return id;
 }
 
+lightusd::next::PropNameId xform_translate_id()
+{
+  static lightusd::next::PropNameId const id = lightusd::next::GetPropNameTable().intern("xformOp:translate");
+  return id;
+}
+
+LocalXform local_xform(UsdPrim const &prim)
+{
+  // Untyped prims do not contribute a transform. ComputeLocalTransform has the
+  // same rule, and it does not need the op list to decide it.
+  if (prim.GetTypeName().empty()) {
+    return {};
+  }
+  LocalXform result;
+  Value const *order_value = prim.GetPropertyValue(xform_order_id());
+  lightusd::next::StringArrayView const order =
+      order_value ? order_value->as_token_array() : lightusd::next::StringArrayView{};
+  if (!order_value || !order || order.empty()) {
+    return result;
+  }
+  result.reset = order[0] == "!resetXformStack!";
+  if (!result.reset && order.size() == 1 && order[0] == "xformOp:translate") {
+    if (Value const *value = prim.GetPropertyValue(xform_translate_id())) {
+      if (double const *d = value->as_double3()) {
+        result.matrix[12] = d[0];
+        result.matrix[13] = d[1];
+        result.matrix[14] = d[2];
+        return result;
+      }
+      if (float const *f = value->as_float3()) {
+        result.matrix[12] = static_cast<double>(f[0]);
+        result.matrix[13] = static_cast<double>(f[1]);
+        result.matrix[14] = static_cast<double>(f[2]);
+        return result;
+      }
+    }
+  }
+  if (!lightusd::next::ComputeLocalTransform(prim, result.matrix.data(), 0.0)) {
+    result.matrix = identity_matrix();
+  }
+  return result;
+}
+
+/**
+ * A prim contributes when it is active, defined, and not a class.
+ *
+ * IsActive / IsDefined / IsAbstract each walk every ancestor through
+ * GetParent, and GetParent rebuilds a path string. The walk only descends
+ * into prims that already passed this test, so an ancestor failure has
+ * already stopped the traversal. The local specifier and active flag are
+ * the remaining opinions.
+ */
 bool prim_is_visited(UsdPrim const &prim)
 {
-  return prim.IsValid() && prim.IsActive() && prim.IsDefined() && !prim.IsAbstract();
+  lightusd::next::PrimSpec const *spec = prim.GetPrimSpec();
+  if (spec == nullptr || !spec->meta().active) {
+    return false;
+  }
+  lightusd::next::PrimSpecifier const specifier = spec->specifier();
+  return specifier != lightusd::next::PrimSpecifier::Over &&
+         specifier != lightusd::next::PrimSpecifier::Class;
 }
 
 std::optional<float> authored_float(UsdPrim const &prim, char const *name)
@@ -180,7 +303,15 @@ void triangulate_faces_from_counts(int const *face_vertex_counts,
     int const *face_vertex_indices,
     std::vector<Index> &out)
 {
+  size_t triangles = 0;
+  for (size_t fi = 0; fi < nfaces; ++fi) {
+    int const n = face_vertex_counts[fi];
+    if (n >= 3) {
+      triangles += static_cast<size_t>(n - 2);
+    }
+  }
   out.clear();
+  out.reserve(triangles * 3);
   int idx = 0;
   for (size_t fi = 0; fi < nfaces; ++fi) {
     int const n = face_vertex_counts[fi];
@@ -189,8 +320,9 @@ void triangulate_faces_from_counts(int const *face_vertex_counts,
       continue;
     }
     int const base = idx;
+    Index const anchor = static_cast<Index>(face_vertex_indices[base]);
     for (int t = 1; t < n - 1; ++t) {
-      out.push_back(static_cast<Index>(face_vertex_indices[base]));
+      out.push_back(anchor);
       out.push_back(static_cast<Index>(face_vertex_indices[base + t]));
       out.push_back(static_cast<Index>(face_vertex_indices[base + t + 1]));
     }
@@ -246,6 +378,22 @@ struct GeometryKeyHash {
     hash ^= std::hash<size_t>{}(key.material) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
     hash ^= static_cast<size_t>(key.guide) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
     return hash;
+  }
+};
+
+struct PrototypePathHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view text) const noexcept
+  {
+    return std::hash<std::string_view>{}(text);
+  }
+};
+
+struct PrototypePathEq {
+  using is_transparent = void;
+  bool operator()(std::string_view lhs, std::string_view rhs) const noexcept
+  {
+    return lhs == rhs;
   }
 };
 
@@ -335,6 +483,44 @@ std::vector<int> topology_ints(UsdPrim const &prim, char const *name)
   return out;
 }
 
+bool fill_positions(Value const &value, std::vector<Position> &out)
+{
+  lightusd::next::ArrayScratch<float> floats;
+  lightusd::next::ArrayView<float> view;
+  if (lightusd::next::GetFloatArrayView(value, &floats, &view) && view.size >= 3 && view.size % 3 == 0) {
+    size_t const count = view.size / 3;
+    out.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = {view[i * 3 + 0], view[i * 3 + 1], view[i * 3 + 2]};
+    }
+    return true;
+  }
+
+  lightusd::next::ArrayScratch<double> doubles;
+  lightusd::next::ArrayView<double> wide;
+  if (lightusd::next::GetDoubleArrayView(value, &doubles, &wide) && wide.size >= 3 && wide.size % 3 == 0) {
+    size_t const count = wide.size / 3;
+    out.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = {static_cast<float>(wide[i * 3 + 0]),
+          static_cast<float>(wide[i * 3 + 1]),
+          static_cast<float>(wide[i * 3 + 2])};
+    }
+    return true;
+  }
+
+  std::vector<float> flat;
+  if (!copy_float_components(value, flat) || flat.size() < 3 || flat.size() % 3 != 0) {
+    return false;
+  }
+  size_t const count = flat.size() / 3;
+  out.resize(count);
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = {flat[i * 3 + 0], flat[i * 3 + 1], flat[i * 3 + 2]};
+  }
+  return true;
+}
+
 bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Options options)
 {
   ZoneScopedN("USD extract mesh");
@@ -343,11 +529,24 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
     return false;
   }
 
-  std::vector<float> points = geom.GetPoints();
-  if (points.empty()) {
-    points = attribute_floats(prim, "points");
+  scratch.positions.clear();
+  if (Value const *points = prim.GetPropertyValue("points")) {
+    fill_positions(*points, scratch.positions);
   }
-  if (points.size() < 3 || points.size() % 3 != 0) {
+  if (scratch.positions.empty()) {
+    std::vector<float> points = geom.GetPoints();
+    if (points.empty()) {
+      points = attribute_floats(prim, "points");
+    }
+    if (points.size() >= 3 && points.size() % 3 == 0) {
+      size_t const count = points.size() / 3;
+      scratch.positions.resize(count);
+      for (size_t i = 0; i < count; ++i) {
+        scratch.positions[i] = {points[i * 3 + 0], points[i * 3 + 1], points[i * 3 + 2]};
+      }
+    }
+  }
+  if (scratch.positions.empty()) {
     return false;
   }
   std::vector<int> face_vertex_counts = geom.GetFaceVertexCounts();
@@ -362,12 +561,7 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
     return false;
   }
 
-  size_t const vertex_count = points.size() / 3;
-  scratch.positions.clear();
-  scratch.positions.reserve(vertex_count);
-  for (size_t i = 0; i < vertex_count; ++i) {
-    scratch.positions.push_back(Position{points[i * 3 + 0], points[i * 3 + 1], points[i * 3 + 2]});
-  }
+  size_t const vertex_count = scratch.positions.size();
   scratch.face_vertex_counts = std::move(face_vertex_counts);
   scratch.face_vertex_indices = std::move(face_vertex_indices);
 
@@ -396,7 +590,7 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
     if (normals.empty()) {
       normals = attribute_floats(prim, "normals");
     }
-    if (normals.size() == points.size()) {
+    if (normals.size() == vertex_count * 3) {
       scratch.normals_xyz = std::move(normals);
     }
     std::vector<float> uvs = geom.GetUVs();
@@ -413,10 +607,10 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
   return true;
 }
 
-void finalize_mesh_from_scratch(MeshGeometryScratch const &scratch, Mesh &mesh, Options options)
+void finalize_mesh_from_scratch(MeshGeometryScratch &&scratch, Mesh &mesh, Options options)
 {
   ZoneScopedN("USD finalize mesh");
-  mesh.positions = scratch.positions;
+  mesh.positions = std::move(scratch.positions);
   triangulate_faces_from_counts(scratch.face_vertex_counts.data(),
       scratch.face_vertex_counts.size(),
       scratch.face_vertex_indices.data(),
@@ -463,6 +657,7 @@ void finalize_mesh_from_scratch(MeshGeometryScratch const &scratch, Mesh &mesh, 
 
   auto min_pos = mesh.positions[0];
   auto max_pos = mesh.positions[0];
+  mr::Vec3f center(0, 0, 0);
   for (auto const &pos : mesh.positions) {
     min_pos[0] = std::min(min_pos[0], pos[0]);
     min_pos[1] = std::min(min_pos[1], pos[1]);
@@ -470,14 +665,10 @@ void finalize_mesh_from_scratch(MeshGeometryScratch const &scratch, Mesh &mesh, 
     max_pos[0] = std::max(max_pos[0], pos[0]);
     max_pos[1] = std::max(max_pos[1], pos[1]);
     max_pos[2] = std::max(max_pos[2], pos[2]);
+    center += mr::Vec3f(pos[0], pos[1], pos[2]);
   }
   mesh.aabb.min = {min_pos[0], min_pos[1], min_pos[2]};
   mesh.aabb.max = {max_pos[0], max_pos[1], max_pos[2]};
-
-  mr::Vec3f center(0, 0, 0);
-  for (auto const &p : mesh.positions) {
-    center += mr::Vec3f(p[0], p[1], p[2]);
-  }
   float const inv_n = 1.f / static_cast<float>(mesh.positions.size());
   center = mr::Vec3f(center.x() * inv_n, center.y() * inv_n, center.z() * inv_n);
   float r2 = 0.f;
@@ -713,56 +904,120 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
   std::filesystem::path const stage_dir = asset_path.parent_path();
 
   std::vector<UsdPrim> material_prims;
+  std::unordered_map<void const *, size_t> material_by_spec;
   std::unordered_map<std::string, size_t> material_index_by_path;
 
-  auto collect_materials = [&](auto const &self, UsdPrim const &prim) -> void {
-    if (!prim_is_visited(prim)) {
-      return;
+  auto material_index_for = [&](std::string const &bound) -> size_t {
+    if (bound.empty()) {
+      return 0;
     }
-    if (lightusd::next::IsMaterial(prim)) {
-      std::string const key = prim.GetPath().str();
-      if (material_index_by_path.emplace(key, material_prims.size() + 1).second) {
-        material_prims.push_back(prim);
+    UsdPrim bound_material = stage.GetPrimAtPath(bound);
+    if (!bound_material.IsValid() || !lightusd::next::IsMaterial(bound_material)) {
+      return 0;
+    }
+    if (void const *spec = bound_material.GetPrimSpec()) {
+      auto it = material_by_spec.find(spec);
+      if (it != material_by_spec.end()) {
+        return it->second;
       }
+      size_t const index = material_prims.size() + 1;
+      material_by_spec.emplace(spec, index);
+      material_prims.push_back(std::move(bound_material));
+      return index;
     }
-    for (UsdPrim const &child : prim.GetChildren()) {
-      self(self, child);
+    auto it = material_index_by_path.find(bound);
+    if (it != material_index_by_path.end()) {
+      return it->second;
     }
+    size_t const index = material_prims.size() + 1;
+    material_index_by_path.emplace(bound, index);
+    material_prims.push_back(std::move(bound_material));
+    return index;
+  };
+
+  struct ProtoPiece {
+    size_t slot = 0;
+    RowMatrix relative_to_root{};
+  };
+  struct ProtoCamera {
+    UsdPrim prim;
+    RowMatrix relative_to_root{};
+  };
+  struct ProtoRecord {
+    std::vector<ProtoPiece> pieces;
+    std::vector<ProtoCamera> cameras;
+    std::vector<UsdPrim> lights;
+  };
+  struct SeenCamera {
+    UsdPrim prim;
+    RowMatrix world{};
   };
 
   std::vector<MeshBuildItem> mesh_items;
   std::unordered_map<GeometryKey, size_t, GeometryKeyHash> geometry_slot;
+  std::unordered_map<std::string, ProtoRecord, PrototypePathHash, PrototypePathEq> prototype_records;
+  std::vector<SeenCamera> seen_cameras;
+  std::vector<UsdPrim> seen_lights;
   constexpr size_t rejected_geometry = static_cast<size_t>(-1);
+
+  auto replay_prototype = [&](ProtoRecord const &record, RowMatrix const &world) {
+    for (ProtoPiece const &piece : record.pieces) {
+      RowMatrix placed{};
+      multiply_row_major(piece.relative_to_root, world, placed);
+      mesh_items[piece.slot].worlds.push_back(placed);
+    }
+    for (ProtoCamera const &camera : record.cameras) {
+      RowMatrix placed{};
+      multiply_row_major(camera.relative_to_root, world, placed);
+      append_camera(camera.prim, placed, model);
+      seen_cameras.push_back(SeenCamera{camera.prim, placed});
+    }
+    for (UsdPrim const &light : record.lights) {
+      append_light(stage, light, model);
+      seen_lights.push_back(light);
+    }
+  };
+
   auto walk_scene = [&](auto const &self, UsdPrim const &prim, RowMatrix const &parent_world) -> void {
     if (!prim_is_visited(prim)) {
       return;
     }
-    RowMatrix const local = local_matrix(prim);
+    LocalXform const local = local_xform(prim);
     // !resetXformStack! drops the parent chain and keeps the stage up-axis correction.
-    RowMatrix const &inherited =
-        lightusd::next::HasResetXformStack(prim) ? up_correction : parent_world;
+    RowMatrix const &inherited = local.reset ? up_correction : parent_world;
     RowMatrix world{};
-    multiply_row_major(local, inherited, world);
+    multiply_row_major(local.matrix, inherited, world);
 
-    if (lightusd::next::IsMesh(prim)) {
-      size_t material_index = 0;
+    std::string_view proto_view;
+    if (lightusd::next::PrimSpec const *spec = prim.GetPrimSpec()) {
+      std::string const &path = spec->meta().instance_prototype();
+      if (!path.empty()) {
+        proto_view = path;
+        auto const cached = prototype_records.find(proto_view);
+        if (cached != prototype_records.end()) {
+          replay_prototype(cached->second, world);
+          return;
+        }
+      }
+    }
+
+    size_t const items_before = mesh_items.size();
+    std::vector<size_t> worlds_before;
+    size_t const cameras_before = seen_cameras.size();
+    size_t const lights_before = seen_lights.size();
+    if (!proto_view.empty()) {
+      worlds_before.resize(items_before);
+      for (size_t i = 0; i < items_before; ++i) {
+        worlds_before[i] = mesh_items[i].worlds.size();
+      }
+    }
+
+    std::string const &type = prim.GetTypeName();
+    if (type == "Mesh") {
       bool const guide = is_guide_purpose(prim);
       std::string const bound =
           lightusd::next::GetInheritedBoundMaterialPath(stage, prim.GetPath().str());
-      if (!bound.empty()) {
-        auto it = material_index_by_path.find(bound);
-        if (it == material_index_by_path.end()) {
-          UsdPrim bound_material = stage.GetPrimAtPath(bound);
-          if (bound_material.IsValid() && lightusd::next::IsMaterial(bound_material)) {
-            material_index = material_prims.size() + 1;
-            material_index_by_path.emplace(bound, material_index);
-            material_prims.push_back(bound_material);
-          }
-        }
-        else {
-          material_index = it->second;
-        }
-      }
+      size_t const material_index = material_index_for(bound);
 
       void const *spec = prim.GetPrimSpec();
       GeometryKey const key{spec, material_index, guide};
@@ -792,21 +1047,54 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
         }
       }
     }
-    else if (lightusd::next::IsCamera(prim)) {
+    else if (type == "Camera") {
       append_camera(prim, world, model);
+      seen_cameras.push_back(SeenCamera{prim, world});
     }
-    else if (lightusd::next::IsLight(prim)) {
+    else if (type.size() >= 5 && type.find("Light") != std::string::npos && lightusd::next::IsLight(prim)) {
       append_light(stage, prim, model);
+      seen_lights.push_back(prim);
     }
 
     for (UsdPrim const &child : prim.GetChildren()) {
       self(self, child, world);
     }
+
+    if (proto_view.empty() || prototype_records.find(proto_view) != prototype_records.end()) {
+      return;
+    }
+    RowMatrix inverse{};
+    if (!invert_row_major(world, inverse)) {
+      return;
+    }
+    ProtoRecord record;
+    for (size_t slot = 0; slot < worlds_before.size(); ++slot) {
+      for (size_t w = worlds_before[slot]; w < mesh_items[slot].worlds.size(); ++w) {
+        ProtoPiece piece;
+        piece.slot = slot;
+        multiply_row_major(mesh_items[slot].worlds[w], inverse, piece.relative_to_root);
+        record.pieces.push_back(piece);
+      }
+    }
+    for (size_t slot = items_before; slot < mesh_items.size(); ++slot) {
+      for (RowMatrix const &mesh_world : mesh_items[slot].worlds) {
+        ProtoPiece piece;
+        piece.slot = slot;
+        multiply_row_major(mesh_world, inverse, piece.relative_to_root);
+        record.pieces.push_back(piece);
+      }
+    }
+    record.cameras.reserve(seen_cameras.size() - cameras_before);
+    for (size_t i = cameras_before; i < seen_cameras.size(); ++i) {
+      ProtoCamera camera;
+      camera.prim = seen_cameras[i].prim;
+      multiply_row_major(seen_cameras[i].world, inverse, camera.relative_to_root);
+      record.cameras.push_back(std::move(camera));
+    }
+    record.lights.assign(seen_lights.begin() + static_cast<std::ptrdiff_t>(lights_before), seen_lights.end());
+    prototype_records.emplace(std::string(proto_view), std::move(record));
   };
 
-  for (UsdPrim const &root : stage.GetRootPrims()) {
-    collect_materials(collect_materials, root);
-  }
   for (UsdPrim const &root : stage.GetRootPrims()) {
     walk_scene(walk_scene, root, up_correction);
   }
@@ -835,8 +1123,8 @@ bool load_usd_into_model(Model &model, std::filesystem::path const &path, Option
     ZoneScopedN("USD convert meshes");
     tbb::parallel_for(size_t{0}, mesh_items.size(), [&](size_t i) {
       Mesh &mesh = model.meshes[i];
-      MeshBuildItem const &item = mesh_items[i];
-      finalize_mesh_from_scratch(item.scratch, mesh, options);
+      MeshBuildItem &item = mesh_items[i];
+      finalize_mesh_from_scratch(std::move(item.scratch), mesh, options);
       if (mesh.indices.empty()) {
         return;
       }

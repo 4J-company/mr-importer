@@ -368,6 +368,42 @@ TEST(UsdImport, NativeInstancesShareGeometry)
   EXPECT_TRUE(saw_b);
 }
 
+TEST(UsdImport, InstancedPrototypeKeepsRelativeTransformAndOneMaterial)
+{
+  auto model = mr::importer::import(data_file("instance_group.usda"), material_options());
+  ASSERT_TRUE(model.has_value());
+  ASSERT_GE(model->materials.size(), 2u);
+  ASSERT_LE(model->materials.size(), 3u);
+  ASSERT_FALSE(model->meshes.empty());
+  std::size_t transforms = 0;
+  bool saw_source = false;
+  bool saw_group = false;
+  bool saw_b = false;
+  bool saw_c = false;
+  for (auto const &mesh : model->meshes) {
+    EXPECT_EQ(mesh.name, "Shape");
+    ASSERT_LT(mesh.material, model->materials.size());
+    EXPECT_NE(mesh.material, 0u);
+    EXPECT_NEAR(model->materials[mesh.material].constants.base_color_factor.r(), 0.2f, 1e-4f);
+    EXPECT_NEAR(model->materials[mesh.material].constants.roughness_factor, 0.2f, 1e-4f);
+    for (auto const &transform : mesh.transforms) {
+      float const x = translation(transform, 0);
+      float const y = translation(transform, 1);
+      float const z = translation(transform, 2);
+      saw_source = saw_source || (std::abs(x - 1.f) < 1e-3f && std::abs(y) < 1e-3f && std::abs(z) < 1e-3f);
+      saw_group = saw_group || (std::abs(x - 111.f) < 1e-3f && std::abs(y) < 1e-3f && std::abs(z) < 1e-3f);
+      saw_b = saw_b || (std::abs(x - 1.f) < 1e-3f && std::abs(y - 5.f) < 1e-3f && std::abs(z) < 1e-3f);
+      saw_c = saw_c || (std::abs(x - 1.f) < 1e-3f && std::abs(y) < 1e-3f && std::abs(z - 7.f) < 1e-3f);
+      ++transforms;
+    }
+  }
+  EXPECT_EQ(transforms, 4u);
+  EXPECT_TRUE(saw_source);
+  EXPECT_TRUE(saw_group);
+  EXPECT_TRUE(saw_b);
+  EXPECT_TRUE(saw_c);
+}
+
 TEST(UsdImport, HalfPointsAndInt64Indices)
 {
   auto model = mr::importer::import(data_file("wide_mesh.usda"), mr::importer::Options::LoadMeshAttributes);
