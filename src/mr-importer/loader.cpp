@@ -525,6 +525,17 @@ static bool decode_draco_primitive(mr::Options options,
         out_attributes[i].texcoord = {src[i * 2], src[i * 2 + 1]};
       }
     }
+    else if (attribute_name == "COLOR_0" && component_type == fastgltf::ComponentType::Float) {
+      const float *src = reinterpret_cast<const float *>(attr_buffer.data());
+      int const comps = draco_attr->num_components();
+      out_attributes.is_color_present = true;
+      for (size_t i = 0; i < mesh->num_points(); ++i) {
+        float const r = src[i * comps];
+        float const g = comps > 1 ? src[i * comps + 1] : 0.f;
+        float const b = comps > 2 ? src[i * comps + 2] : 0.f;
+        out_attributes[i].color = Color(r, g, b, 1.f);
+      }
+    }
     else {
       DEBUG_ASSERT(false, "Unhandled attribute", attribute_name);
     }
@@ -547,6 +558,8 @@ static std::optional<Mesh> get_mesh_from_primitive(
   using namespace fastgltf;
 
   Mesh mesh;
+  // The extra bitfields on the attribute array are not value-initialized.
+  mesh.attributes.is_color_present = false;
 
   if (decode_draco_primitive(
           options, asset, primitive, mesh.positions, mesh.attributes, mesh.indices)) {
@@ -586,6 +599,14 @@ static std::optional<Mesh> get_mesh_from_primitive(
 
     if (mr::is_enabled(options, mr::Options::LoadMeshAttributes)) {
       ASSERT(mesh.positions.size() == mesh.attributes.size());
+    }
+
+    // A missing COLOR_0 is white. resize() value-initializes Color to zero,
+    // and multiplying that into the base color blacks out every other scene.
+    if (!mesh.attributes.empty() && !mesh.attributes.is_color_present) {
+      for (auto &attr : mesh.attributes) {
+        attr.color = Color(1.f, 1.f, 1.f, 1.f);
+      }
     }
 
     return mesh;
@@ -671,6 +692,43 @@ static std::optional<Mesh> get_mesh_from_primitive(
           }
         },
         [&]() {
+          if (is_disabled(options, Options::LoadMeshAttributes)) {
+            return;
+          }
+
+          std::optional<AccessorDescription> colors =
+              get_accessor_by_name(options, asset, primitive, "COLOR_0");
+          if (!colors.has_value()) {
+            return;
+          }
+          auto const type = colors.value().accessor.type;
+          if (type != fastgltf::AccessorType::Vec3 && type != fastgltf::AccessorType::Vec4) {
+            MR_ERROR("COLOR_0 is not vec3 or vec4 ({})", getAccessorTypeName(type));
+            return;
+          }
+          mesh.attributes.is_color_present = true;
+          {
+            std::lock_guard lock(attributes_resize_mutex);
+            mesh.attributes.resize(colors.value().accessor.count);
+          }
+          // Vertex alpha is ignored. glTF files such as vikings store the
+          // paint in RGB and leave alpha at 0, which would hide the surface.
+          if (type == fastgltf::AccessorType::Vec4) {
+            fastgltf::iterateAccessorWithIndex<glm::vec4>(asset,
+                colors.value().accessor,
+                [&](glm::vec4 v, int index) {
+                  mesh.attributes[index].color = Color(v.x, v.y, v.z, 1.f);
+                });
+          }
+          else {
+            fastgltf::iterateAccessorWithIndex<glm::vec3>(asset,
+                colors.value().accessor,
+                [&](glm::vec3 v, int index) {
+                  mesh.attributes[index].color = Color(v.x, v.y, v.z, 1.f);
+                });
+          }
+        },
+        [&]() {
           if (!primitive.indicesAccessor.has_value()) {
             MR_ERROR("Primitive didn't contain indices - we don't support that");
             error = true;
@@ -695,6 +753,14 @@ static std::optional<Mesh> get_mesh_from_primitive(
 
     if (error) {
       return std::nullopt;
+    }
+
+    // A missing COLOR_0 is white. resize() value-initializes Color to zero,
+    // and multiplying that into the base color blacks out every other scene.
+    if (!mesh.attributes.empty() && !mesh.attributes.is_color_present) {
+      for (auto &attr : mesh.attributes) {
+        attr.color = Color(1.f, 1.f, 1.f, 1.f);
+      }
     }
   }
 
