@@ -1412,6 +1412,16 @@ static std::vector<MaterialData> get_materials_from_asset(
         dst.constants.normal_map_intensity = 1;
         dst.constants.emissive_strength = src.emissiveStrength;
 
+        // Specular-glossiness replaces the metallic-roughness factors. Leaving
+        // the glTF default metallicFactor of 1 makes every such surface a metal
+        // with no environment, so the diffuse texture never shows.
+        if (src.specularGlossiness) {
+          const auto &sg = *src.specularGlossiness;
+          dst.constants.base_color_factor = color_from_nvec4(sg.diffuseFactor);
+          dst.constants.metallic_factor = 0.f;
+          dst.constants.roughness_factor = 1.f - sg.glossinessFactor;
+        }
+
         tbb::concurrent_vector<TextureData> textures;
 
         tbb::parallel_invoke(

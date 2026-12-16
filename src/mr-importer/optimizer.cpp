@@ -495,9 +495,20 @@ Mesh generate_mesh_attributes(Mesh mesh)
     mr::Vec3f e1 = p2 - p0;
 
     if (auto norm = e0.cross(e1).normalized()) {
-      normals[idx0] += norm.value();
-      normals[idx1] += norm.value();
-      normals[idx2] += norm.value();
+      // A double-sided sheet repeats each face with the opposite winding and
+      // the same vertices. Summing both cancels the ground normal to zero,
+      // so the lit view keeps only the walls.
+      mr::Vec3f const face = norm.value();
+      auto accumulate = [&](uint32_t index) {
+        mr::Vec3f &sum = normals[index];
+        if (sum.dot(sum) > 0.f && sum.dot(face) < 0.f) {
+          return;
+        }
+        sum += face;
+      };
+      accumulate(idx0);
+      accumulate(idx1);
+      accumulate(idx2);
     }
     else {
       fcnt++;
