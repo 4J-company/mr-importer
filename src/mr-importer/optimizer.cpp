@@ -162,8 +162,9 @@ static std::pair<size_t, float> determine_lod_count_and_ratio(
     size_t result_indices_size = result_indices.size();
     size_t result_shadow_indices_size = result_shadow_indices.size();
 
-    index_array.append_range(std::move(result_indices));
-    index_array.append_range(std::move(result_shadow_indices));
+    index_array.insert(index_array.end(), result_indices.begin(), result_indices.end());
+    index_array.insert(
+        index_array.end(), result_shadow_indices.begin(), result_shadow_indices.end());
 
     result_indices_span =
         IndexSpan(index_array.data() + original_index_array_size, result_indices_size);
@@ -563,17 +564,29 @@ void add_optimizer_nodes(FlowGraph &graph, const Options &options)
               meshopt_Stream {mesh.attributes.data(), sizeof(VertexAttributes), sizeof(VertexAttributes)},
           };
           auto [count, ratio] = determine_lod_count_and_ratio(mesh.positions, mesh.lods[0].indices);
-          generate_lod_set(mesh, streams, count, ratio);
+          if (count > 0) {
+            generate_lod_set(mesh, streams, static_cast<int>(count), ratio);
+          }
         }
 
         if (options & Options::GenerateMeshlets) {
-          tbb::parallel_for<size_t>(0, mesh.lods.size(), [&mesh](size_t i) {
+          auto const build_one = [&mesh](size_t i) {
             if (mesh.lods[i].indices.size() < 3) {
               return;
             }
             std::tie(mesh.lods[i].meshlet_array, mesh.lods[i].meshlet_bounds) =
                 generate_meshlets(mesh.positions, mesh.lods[i].indices);
-          });
+          };
+          // The mesh processor is already parallel across meshes. A nested
+          // parallel_for over a single LOD only pays the scheduler.
+          if (mesh.lods.size() <= 1) {
+            if (!mesh.lods.empty()) {
+              build_one(0);
+            }
+          }
+          else {
+            tbb::parallel_for<size_t>(0, mesh.lods.size(), build_one);
+          }
         }
         // clang-format on
 

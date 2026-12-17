@@ -1,0 +1,14 @@
+#usda 1.0
+(
+    upAxis = "Y"
+)
+
+def Mesh "HalfMesh"
+{
+    int[] faceVertexCounts = [3]
+    int64[] faceVertexIndices = [0, 1, 2]
+    point3h[] points = [(0, 0, 0), (1, 0, 0), (0, 2, 0)]
+    normal3h[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1)]
+    texCoord2h[] primvars:st = [(0, 0), (1, 0), (0, 1)]
+    uniform token subdivisionScheme = "none"
+}
