@@ -301,7 +301,8 @@ std::string prim_path_from_connection(std::string path)
 void triangulate_faces_from_counts(int const *face_vertex_counts,
     size_t nfaces,
     int const *face_vertex_indices,
-    std::vector<Index> &out)
+    std::vector<Index> &out,
+    bool flip_winding)
 {
   size_t triangles = 0;
   for (size_t fi = 0; fi < nfaces; ++fi) {
@@ -322,9 +323,13 @@ void triangulate_faces_from_counts(int const *face_vertex_counts,
     int const base = idx;
     Index const anchor = static_cast<Index>(face_vertex_indices[base]);
     for (int t = 1; t < n - 1; ++t) {
+      Index const i1 = static_cast<Index>(face_vertex_indices[base + t]);
+      Index const i2 = static_cast<Index>(face_vertex_indices[base + t + 1]);
+      // leftHanded polygons face the opposite way from the stored corner order.
+      // Generated normals follow this winding, so keep the USD front side.
       out.push_back(anchor);
-      out.push_back(static_cast<Index>(face_vertex_indices[base + t]));
-      out.push_back(static_cast<Index>(face_vertex_indices[base + t + 1]));
+      out.push_back(flip_winding ? i2 : i1);
+      out.push_back(flip_winding ? i1 : i2);
     }
     idx += n;
   }
@@ -350,6 +355,7 @@ struct MeshGeometryScratch {
   std::vector<int> face_vertex_indices;
   std::vector<float> normals_xyz;
   std::vector<float> uv_xy;
+  bool left_handed = false;
 };
 
 struct MeshBuildItem {
@@ -583,6 +589,13 @@ bool extract_mesh_geometry(UsdPrim const &prim, MeshGeometryScratch &scratch, Op
 
   scratch.normals_xyz.clear();
   scratch.uv_xy.clear();
+  scratch.left_handed = false;
+  if (Value const *orientation = prim.GetPropertyValue("orientation")) {
+    if (auto token = orientation->as_token()) {
+      scratch.left_handed = (*token == "leftHanded");
+    }
+  }
+
   if (is_enabled(options, Options::LoadMeshAttributes)) {
     // Only vertex-sized arrays are consumed. Face-varying data is left unused,
     // matching the previous importer.
@@ -614,7 +627,8 @@ void finalize_mesh_from_scratch(MeshGeometryScratch &&scratch, Mesh &mesh, Optio
   triangulate_faces_from_counts(scratch.face_vertex_counts.data(),
       scratch.face_vertex_counts.size(),
       scratch.face_vertex_indices.data(),
-      mesh.indices);
+      mesh.indices,
+      scratch.left_handed);
   if (mesh.indices.empty()) {
     mesh = Mesh{};
     return;
